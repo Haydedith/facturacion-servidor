@@ -1,0 +1,1515 @@
+"""
+Mesa de Facturación Tándem — servidor (backend)
+------------------------------------------------
+Recibe las solicitudes del portal, las guarda en Supabase y envía el correo con adjuntos por Brevo.
+
+Configuración: todo se define en Render → Environment (nunca en este archivo).
+  Obligatorias : SUPABASE_URL, SUPABASE_KEY (clave service_role), BREVO_API_KEY
+  Inicio de sesión (Etapa 3):
+    AUTH_SECRET       texto largo y secreto (mínimo 32 caracteres) para firmar las sesiones
+    ADMIN_EMAILS      correos de administradores, separados por coma (por defecto hparaguay@tandem.pe)
+    AUTH_OBLIGATORIA  "true" = nadie entra sin iniciar sesión; "false" = modo de transición
+    SESION_HORAS      duración de la sesión (por defecto 8)
+  Conexión con SAP (Etapa 2):
+    SAP_AGENT_KEY     llave secreta (mínimo 32 caracteres) que usa el script de SAP de la administradora
+  Facturación de intereses: tablas intereses_empresas e intereses_pedidos (ACTUALIZAR_SUPABASE_intereses.sql)
+  Opcionales   : SENDER_EMAIL, NOTIFY_EMAIL (puede ser varios, separados por coma), ALLOWED_ORIGINS
+"""
+import base64
+import hashlib
+import hmac
+import html
+import json
+import logging
+import os
+import re
+import secrets
+import time
+import unicodedata
+from datetime import datetime, timedelta, timezone
+from functools import wraps
+
+import requests
+from flask import Flask, g, jsonify, request
+from flask_cors import CORS
+from itsdangerous import BadSignature, URLSafeTimedSerializer
+from werkzeug.exceptions import HTTPException
+
+# ─── CONFIGURACIÓN ───────────────────────────────────────────────────────────
+BREVO_API_KEY = os.getenv('BREVO_API_KEY', '')
+SENDER_EMAIL = os.getenv('SENDER_EMAIL', 'hparaguay@tandem.pe')
+SENDER_NAME = 'Mesa de Facturación Tándem'
+NOTIFY_EMAIL = os.getenv('NOTIFY_EMAIL', 'hparaguay@tandem.pe')
+
+SUPABASE_URL = os.getenv('SUPABASE_URL', '').rstrip('/')
+SUPABASE_KEY = os.getenv('SUPABASE_KEY', '')
+SUPABASE_TABLE = 'solicitudes'
+
+# Solo este sitio puede usar el servidor desde un navegador (se pueden poner varios separados por coma).
+ALLOWED_ORIGINS = [o.strip() for o in os.getenv('ALLOWED_ORIGINS', 'https://haydedith.github.io').split(',') if o.strip()]
+
+# Inicio de sesión por código enviado al correo
+AUTH_SECRET = os.getenv('AUTH_SECRET', '')
+AUTH_OBLIGATORIA = os.getenv('AUTH_OBLIGATORIA', 'false').strip().lower() in ('1', 'true', 'si', 'sí', 'yes')
+ADMIN_EMAILS = {e.strip().lower() for e in os.getenv('ADMIN_EMAILS', 'hparaguay@tandem.pe').split(',') if e.strip()}
+try:
+    SESION_HORAS = float(os.getenv('SESION_HORAS', '8'))
+except ValueError:
+    SESION_HORAS = 8.0
+CODIGO_MINUTOS = 10        # el código vence a los 10 minutos
+MAX_INTENTOS = 5           # intentos por código antes de invalidarlo
+MAX_CODIGOS_15MIN = 3      # códigos que se pueden pedir por correo en 15 minutos
+EMAIL_RE = re.compile(r'^[^@\s]+@[^@\s]+\.[^@\s]+$')
+# Valores de respaldo: se usan solo mientras en Supabase no existan la tabla tipos_documento ni la columna empresas.sociedad
+TIPOS_DOC = ('Factura', 'Nota de Crédito', 'Nota de Débito', 'Boleta')
+SOCIEDADES = ('Panorama Outsourcing', 'Sinercorp', 'Panorama Staff', 'Tándem')
+EMPRESA_SOCIEDAD_DEFECTO = {'P. Outsourcing': 'Panorama Outsourcing', 'P. Staff': 'Panorama Staff', 'Sinercorp': 'Sinercorp', 'Tándem': 'Tándem'}
+SKIP_VAL_DEFECTO = ('SD FMRETAIL', 'TIC')   # solicitantes que omiten la validación del nombre del cliente (si no existe la columna)
+
+ESTADOS_VALIDOS = ('Pendiente', 'Facturado', 'Enviado')
+
+# ─── CONEXIÓN CON SAP (el script corre en el computador de la administradora) ───
+SAP_AGENT_KEY = os.getenv('SAP_AGENT_KEY', '')
+LINEAS_TABLE = 'solicitud_lineas'
+MAX_LINEAS = 10
+RETENCION_DIAS_LINEAS = 30             # el detalle de las líneas se borra 30 días después de crear el pedido en SAP
+FACTURA_NUM_RE = re.compile(r'^[A-Z0-9][A-Z0-9\-/]{2,29}$')   # n.º de factura que anota la administradora (ej. F001-00001234)
+PEDIDO_RE = re.compile(r'^\d{5,12}$')   # n.º de pedido SAP: solo dígitos (hoy facturas 3xxxxx, notas de crédito 6xxxxx)
+FACTURA_SD_RE = re.compile(r'^9\d{6,11}$')  # factura SD (empieza con 9)
+RESULTADOS_SAP = ('Creado', 'Error', 'Manual')
+SOL_ID_RE = re.compile(r'^SOL-[A-Z0-9]{4,20}$')
+EXT_PERMITIDAS = ('.pdf', '.xlsx', '.xls')
+MAX_ARCHIVOS = 20                        # varios archivos del mismo tipo (p. ej. una HES por línea) más los demás documentos
+MAX_BYTES_ARCHIVO = 5 * 1024 * 1024      # el portal ya limita a 1.8 MB; esto es la red de seguridad del servidor
+MAX_BYTES_TOTAL = 14 * 1024 * 1024       # Brevo admite 20 MB por correo (incluye el contenido codificado)
+
+app = Flask(__name__)
+app.config['MAX_CONTENT_LENGTH'] = 25 * 1024 * 1024
+CORS(app, origins=ALLOWED_ORIGINS)
+logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
+log = app.logger
+
+
+# ─── UTILIDADES ──────────────────────────────────────────────────────────────
+def ahora():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def sb_configurado():
+    return bool(SUPABASE_URL and SUPABASE_KEY)
+
+
+def sb_headers(extra=None):
+    h = {'apikey': SUPABASE_KEY, 'Authorization': f'Bearer {SUPABASE_KEY}', 'Content-Type': 'application/json'}
+    if extra:
+        h.update(extra)
+    return h
+
+
+def limpiar(valor, maximo=500):
+    """Texto simple: sin saltos de línea raros, recortado."""
+    s = '' if valor is None else str(valor)
+    s = re.sub(r'[\r\n\t]+', ' ', s).strip()
+    return s[:maximo]
+
+
+def nombre_seguro(nombre):
+    """Evita rutas, caracteres raros y nombres larguísimos en los adjuntos."""
+    n = os.path.basename(str(nombre or 'documento').replace('\\', '/'))
+    n = re.sub(r'[^\w.\-() ]', '_', n, flags=re.UNICODE).strip(' .')
+    return (n[:120] or 'documento')
+
+
+def firma_valida(ext, contenido):
+    """Comprueba que el archivo realmente sea de ese tipo (no solo que lo diga el nombre)."""
+    if ext == '.pdf':
+        return contenido[:5] == b'%PDF-'
+    if ext in ('.xlsx', '.xls'):
+        return contenido[:2] == b'PK' or contenido[:4] == b'\xd0\xcf\x11\xe0'
+    return False
+
+
+def a_monto(valor):
+    """Convierte a número con 2 decimales; si no es un número razonable devuelve None."""
+    try:
+        n = float(valor)
+    except (TypeError, ValueError):
+        return None
+    if n != n or n < 0 or n > 1e10:
+        return None
+    return round(n, 2)
+
+
+def texto_mat(valor):
+    """El MAT puede venir como texto o como número (164, 164.0): siempre se devuelve como texto limpio."""
+    if valor is None or isinstance(valor, bool):
+        return ''
+    if isinstance(valor, float) and valor.is_integer():
+        valor = int(valor)
+    return str(valor).strip()[:60]
+
+
+def a_moneda(valor):
+    t = str(valor or '').strip().upper()
+    return t if t in ('PEN', 'USD') else None
+
+
+def a_numero(valor, maximo=1e10, decimales=4):
+    """Número no negativo y razonable, o None."""
+    try:
+        n = float(valor)
+    except (TypeError, ValueError):
+        return None
+    if n != n or n < 0 or n > maximo:
+        return None
+    return round(n, decimales)
+
+
+def limpiar_lineas(valor):
+    """Líneas de la plantilla que leyó el portal. Devuelve una lista limpia (máximo MAX_LINEAS); lo inválido se descarta."""
+    if not isinstance(valor, list):
+        return []
+    salida = []
+    for x in valor[:MAX_LINEAS]:
+        if not isinstance(x, dict):
+            continue
+        cantidad = a_numero(x.get('cantidad'), 1e7, 3)
+        precio = a_numero(x.get('precio', x.get('precio_unit')), 1e9, 4)
+        if not cantidad or precio is None:
+            continue
+        salida.append({'linea': len(salida) + 1, 'cantidad': cantidad,
+                       'glosa': limpiar(x.get('glosa'), 40), 'glosa2': limpiar(x.get('glosa2'), 35),
+                       'moneda': a_moneda(x.get('moneda')) or 'PEN', 'precio_unit': precio,
+                       'subtotal': a_numero(x.get('subtotal'), 1e10, 2),
+                       'engagement': limpiar(x.get('eng', x.get('engagement')), 60), 'cebe': limpiar(x.get('cebe'), 20)})
+    return salida
+
+
+def normalizar_doc(valor):
+    """N.º de documento SAP sin espacios ni ceros iniciales (SAP muestra 0093641620; se escribe 93641620)."""
+    return re.sub(r'\s', '', str(valor or '')).lstrip('0')
+
+
+def error(mensaje, codigo):
+    return jsonify({'ok': False, 'error': mensaje}), codigo
+
+
+# ─── INICIO DE SESIÓN: códigos por correo y sesiones firmadas ────────────────
+def es_si(valor):
+    """La base guarda 'Si'/'No' (texto) o true/false: se aceptan ambos."""
+    return str(valor).strip().lower() in ('si', 'sí', 'true', '1', 'yes', 'x')
+
+
+def parse_ts(texto):
+    """Convierte fechas de Supabase (con o sin fracciones/zonas) en datetime con zona UTC."""
+    m = re.match(r'^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(Z|[+-]\d{2}(?::?\d{2})?)?$',
+                 str(texto or '').strip())
+    if not m:
+        raise ValueError('fecha inválida')
+    y, mo, d, h, mi, se, frac, zona = m.groups()
+    micro = int((frac or '0')[:6].ljust(6, '0'))
+    dt = datetime(int(y), int(mo), int(d), int(h), int(mi), int(se), micro, tzinfo=timezone.utc)
+    if zona and zona != 'Z':
+        signo = 1 if zona[0] == '+' else -1
+        hh = int(zona[1:3])
+        mm = int(zona[4:6] if ':' in zona else zona[3:5] or 0)
+        dt = dt - signo * timedelta(hours=hh, minutes=mm)
+    return dt
+
+
+def ip_cliente():
+    return (request.headers.get('X-Forwarded-For', '').split(',')[0].strip() or request.remote_addr or 'desconocida')
+
+
+_limites = {}
+
+
+def dentro_del_limite(clave, maximo, ventana_s):
+    """Límite simple en memoria: máximo N intentos por ventana de tiempo."""
+    t = time.time()
+    lista = [x for x in _limites.get(clave, []) if t - x < ventana_s]
+    if len(lista) >= maximo:
+        _limites[clave] = lista
+        return False
+    lista.append(t)
+    _limites[clave] = lista
+    if len(_limites) > 5000:  # limpieza para no crecer sin fin
+        for k in [k for k, v in _limites.items() if not v or t - v[-1] > 3600]:
+            _limites.pop(k, None)
+    return True
+
+
+def auth_configurada():
+    return len(AUTH_SECRET) >= 32
+
+
+def _serializador():
+    return URLSafeTimedSerializer(AUTH_SECRET, salt='mesa-facturacion-sesion')
+
+
+def hash_codigo(correo, codigo):
+    return hmac.new(AUTH_SECRET.encode(), f'{correo}:{codigo}'.encode(), hashlib.sha256).hexdigest()
+
+
+_cache_solicitantes = {'t': 0.0, 'datos': []}
+
+
+def solicitantes_activos():
+    """Lista de usuarios (se guarda 60 s en memoria para no consultar Supabase en cada petición).
+    Columnas opcionales de la tabla solicitantes: rol ('admin') y omitir_validacion_cliente ('Si'/'No')."""
+    if time.time() - _cache_solicitantes['t'] < 60 and _cache_solicitantes['datos']:
+        return _cache_solicitantes['datos']
+    filas, usadas = consulta_con_opcionales('solicitantes', {'limit': 1000}, 'nombre,activo,correo',
+                                            [('rol',), ('omitir_validacion_cliente',)])
+    hay_omitir = 'omitir_validacion_cliente' in usadas
+    datos = []
+    for x in filas:
+        nombre = x.get('nombre') or ''
+        datos.append({'nombre': nombre, 'correo': (x.get('correo') or '').strip().lower(), 'activo': es_si(x.get('activo')),
+                      'rol': str(x.get('rol') or '').strip().lower(),
+                      'omitir': es_si(x.get('omitir_validacion_cliente')) if hay_omitir else nombre in SKIP_VAL_DEFECTO})
+    _cache_solicitantes.update({'t': time.time(), 'datos': datos})
+    return datos
+
+
+ROLES_VISOR = ('visor', 'visualizador', 'lector')   # valores de la columna «rol» de la tabla solicitantes
+
+
+def buscar_usuario(correo):
+    """Usuario activo con ese correo (sin distinguir mayúsculas) o None. Es administradora si su correo está en
+    ADMIN_EMAILS (Render) o si su rol en la tabla solicitantes es 'admin'."""
+    correo = (correo or '').strip().lower()
+    for u in solicitantes_activos():
+        if u['activo'] and u['correo'] == correo:
+            admin = correo in ADMIN_EMAILS or u['rol'] == 'admin'
+            # Visualizador: ve todo el Panel y el Monitoreo igual que la administradora, pero no puede cambiar nada.
+            visor = (not admin) and u['rol'] in ROLES_VISOR
+            return {'nombre': u['nombre'], 'correo': u['correo'], 'admin': admin, 'visor': visor,
+                    'omitir': bool(u['omitir'])}
+    return None
+
+
+def protegido(solo_admin=False):
+    """Protege una ruta. Con AUTH_OBLIGATORIA=true exige sesión; en modo transición deja pasar sin sesión
+    (como antes), pero si llega una sesión la valida y la usa."""
+    def deco(fn):
+        @wraps(fn)
+        def envoltura(*args, **kwargs):
+            g.usuario = None
+            cab = request.headers.get('Authorization', '')
+            token = cab[7:].strip() if cab.lower().startswith('bearer ') else ''
+            if token:
+                if not auth_configurada():
+                    log.error('Llegó una sesión pero falta AUTH_SECRET (mínimo 32 caracteres) en Render → Environment')
+                    return error('El inicio de sesión no está configurado en el servidor.', 503)
+                try:
+                    datos = _serializador().loads(token, max_age=int(SESION_HORAS * 3600))
+                except BadSignature:
+                    return error('Tu sesión venció. Ingresa de nuevo.', 401)
+                try:
+                    usuario = buscar_usuario(datos.get('c'))
+                except Exception as ex:
+                    log.error('No se pudo validar la sesión: %s', ex)
+                    return error('No se pudo validar tu sesión. Intenta de nuevo en un momento.', 502)
+                if not usuario:
+                    return error('Tu sesión venció. Ingresa de nuevo.', 401)
+                g.usuario = usuario
+            elif AUTH_OBLIGATORIA:
+                return error('Debes iniciar sesión.', 401)
+            if solo_admin and g.usuario is not None and not g.usuario['admin']:
+                return error('No tienes permiso para esta acción.', 403)
+            return fn(*args, **kwargs)
+        return envoltura
+    return deco
+
+
+def enviar_correo_brevo(destino, asunto, html_cuerpo):
+    r = requests.post('https://api.brevo.com/v3/smtp/email',
+                      headers={'api-key': BREVO_API_KEY, 'Content-Type': 'application/json', 'Accept': 'application/json'},
+                      json={'sender': {'name': SENDER_NAME, 'email': SENDER_EMAIL}, 'to': [{'email': destino}],
+                            'subject': asunto, 'htmlContent': html_cuerpo}, timeout=30)
+    if r.status_code not in (200, 201):
+        raise RuntimeError(f'Brevo respondió {r.status_code}: {r.text[:200]}')
+
+
+def tipo_clave_supabase():
+    """Dice qué clase de clave hay en SUPABASE_KEY (sin mostrarla): conviene service_role o secret."""
+    k = SUPABASE_KEY
+    if k.startswith('sb_secret_'):
+        return 'secret'
+    if k.startswith('sb_publishable_'):
+        return 'publishable (anon)'
+    partes = k.split('.')
+    if len(partes) == 3:
+        try:
+            carga = partes[1] + '=' * (-len(partes[1]) % 4)
+            return json.loads(base64.urlsafe_b64decode(carga)).get('role', 'desconocida')
+        except Exception:
+            return 'desconocida'
+    return 'desconocida'
+
+
+@app.route('/auth/solicitar', methods=['POST'])
+def auth_solicitar():
+    """Paso 1: la persona escribe su correo y se le envía un código de 6 dígitos."""
+    if not (auth_configurada() and sb_configurado() and BREVO_API_KEY):
+        log.error('Inicio de sesión sin configurar: faltan AUTH_SECRET (32+ caracteres), SUPABASE_* o BREVO_API_KEY')
+        return error('El inicio de sesión aún no está configurado. Avisa a la administradora.', 503)
+    if not dentro_del_limite(f'sol:{ip_cliente()}', 10, 600):
+        return error('Demasiados intentos. Espera unos minutos e intenta de nuevo.', 429)
+    datos = request.get_json(silent=True) or {}
+    correo = limpiar(datos.get('correo'), 120).lower()
+    if not EMAIL_RE.match(correo):
+        return error('Escribe un correo válido.', 400)
+    mensaje = 'Si el correo está registrado, te enviamos un código. Revisa tu bandeja de entrada y el correo no deseado.'
+
+    try:
+        usuario = buscar_usuario(correo)
+    except Exception as ex:
+        log.error('Login: no se pudo leer solicitantes: %s', ex)
+        return error('No se pudo conectar con el sistema. Intenta de nuevo en un minuto.', 502)
+    if not usuario:
+        return jsonify({'ok': True, 'mensaje': mensaje}), 200  # misma respuesta: no se revela quién está registrado
+
+    try:
+        desde = (datetime.now(timezone.utc) - timedelta(minutes=15)).isoformat()
+        r = requests.get(f'{SUPABASE_URL}/rest/v1/login_codes',
+                         params={'select': 'id', 'correo': f'eq.{correo}', 'created_at': f'gte.{desde}'},
+                         headers=sb_headers(), timeout=15)
+        r.raise_for_status()
+        if len(r.json()) >= MAX_CODIGOS_15MIN:
+            return error('Pediste varios códigos seguidos. Espera unos minutos e intenta de nuevo.', 429)
+        requests.patch(f'{SUPABASE_URL}/rest/v1/login_codes', params={'correo': f'eq.{correo}', 'used': 'eq.false'},
+                       headers=sb_headers({'Prefer': 'return=minimal'}), json={'used': True}, timeout=15)
+        codigo = f'{secrets.randbelow(10 ** 6):06d}'
+        vence = (datetime.now(timezone.utc) + timedelta(minutes=CODIGO_MINUTOS)).isoformat()
+        r = requests.post(f'{SUPABASE_URL}/rest/v1/login_codes', headers=sb_headers({'Prefer': 'return=minimal'}),
+                          json={'correo': correo, 'code_hash': hash_codigo(correo, codigo), 'expires_at': vence}, timeout=15)
+        r.raise_for_status()
+    except Exception as ex:
+        log.error('Login: no se pudo guardar el código para %s: %s', correo, ex)
+        return error('No se pudo generar el código. Intenta de nuevo en un minuto.', 502)
+
+    cuerpo = (f'<p>Hola {html.escape(usuario["nombre"])},</p>'
+              f'<p>Tu código para ingresar a la Mesa de Facturación Tándem es:</p>'
+              f'<p style="font-size:28px;font-weight:bold;letter-spacing:6px;">{codigo}</p>'
+              f'<p>Vence en {CODIGO_MINUTOS} minutos. Si no lo pediste tú, ignora este mensaje.</p>')
+    try:
+        enviar_correo_brevo(correo, 'Tu código de acceso a la Mesa de Facturación', cuerpo)
+    except Exception as ex:
+        log.error('Login: no se pudo enviar el código a %s: %s', correo, ex)
+        return error('No se pudo enviar el correo con el código. Intenta de nuevo en un minuto.', 502)
+    return jsonify({'ok': True, 'mensaje': mensaje}), 200
+
+
+@app.route('/auth/verificar', methods=['POST'])
+def auth_verificar():
+    """Paso 2: la persona escribe el código y recibe una sesión."""
+    if not (auth_configurada() and sb_configurado()):
+        return error('El inicio de sesión aún no está configurado. Avisa a la administradora.', 503)
+    if not dentro_del_limite(f'ver:{ip_cliente()}', 20, 600):
+        return error('Demasiados intentos. Espera unos minutos e intenta de nuevo.', 429)
+    datos = request.get_json(silent=True) or {}
+    correo = limpiar(datos.get('correo'), 120).lower()
+    codigo = re.sub(r'\D', '', str(datos.get('codigo') or ''))
+    if not EMAIL_RE.match(correo) or len(codigo) != 6:
+        return error('Escribe el código de 6 dígitos.', 400)
+    incorrecto = 'Código incorrecto o vencido. Pide uno nuevo si hace falta.'
+
+    try:
+        usuario = buscar_usuario(correo)
+        if not usuario:
+            return error(incorrecto, 401)
+        r = requests.get(f'{SUPABASE_URL}/rest/v1/login_codes',
+                         params={'select': 'id,code_hash,expires_at,attempts', 'correo': f'eq.{correo}',
+                                 'used': 'eq.false', 'order': 'created_at.desc', 'limit': 1},
+                         headers=sb_headers(), timeout=15)
+        r.raise_for_status()
+        filas = r.json()
+        if not filas:
+            return error(incorrecto, 401)
+        fila = filas[0]
+        if parse_ts(fila['expires_at']) < datetime.now(timezone.utc):
+            return error(incorrecto, 401)
+        if int(fila.get('attempts') or 0) >= MAX_INTENTOS:
+            return error('Demasiados intentos con ese código. Pide uno nuevo.', 401)
+        marca = {'Prefer': 'return=minimal'}
+        filtro = {'id': f'eq.{fila["id"]}'}
+        if not hmac.compare_digest(str(fila['code_hash']), hash_codigo(correo, codigo)):
+            requests.patch(f'{SUPABASE_URL}/rest/v1/login_codes', params=filtro, headers=sb_headers(marca),
+                           json={'attempts': int(fila.get('attempts') or 0) + 1}, timeout=15)
+            return error('Código incorrecto. Revisa el número e intenta de nuevo.', 401)
+        requests.patch(f'{SUPABASE_URL}/rest/v1/login_codes', params=filtro, headers=sb_headers(marca),
+                       json={'used': True}, timeout=15)
+    except Exception as ex:
+        log.error('Login: no se pudo verificar el código de %s: %s', correo, ex)
+        return error('No se pudo verificar el código. Intenta de nuevo en un minuto.', 502)
+
+    token = _serializador().dumps({'c': usuario['correo']})
+    return jsonify({'ok': True, 'token': token, 'horas': SESION_HORAS,
+                    'usuario': {'nombre': usuario['nombre'], 'correo': usuario['correo'], 'admin': usuario['admin'], 'visor': usuario['visor'], 'omitir': usuario['omitir']}}), 200
+
+
+@app.route('/auth/yo', methods=['GET'])
+@protegido()
+def auth_yo():
+    """Para que el portal compruebe, al abrirse, que su sesión guardada sigue vigente."""
+    if g.usuario is None:
+        return error('Debes iniciar sesión.', 401)
+    return jsonify({'ok': True, 'usuario': g.usuario}), 200
+
+
+# ─── DATOS DEL CLIENTE, REGLAS Y AVISOS ──────────────────────────────────────
+def cliente_del_usuario(nombre, id_cliente):
+    """Fila del cliente asignado a esa persona (nombre, empresa, MAT y si está activo) o None.
+    El MAT puede estar en una columna mat o MAT; si no existe, queda vacío. Si no hay columna activo, todos están activos."""
+    filas, usadas = consulta_con_opcionales('clientes_por_solicitante',
+                                            {'solicitante': f'eq.{nombre}', 'id_cliente': f'eq.{id_cliente}', 'limit': 1},
+                                            'nombre_cliente,empresa', [('mat', 'MAT'), ('activo',)])
+    if not filas:
+        return None
+    fila = filas[0]
+    fila['mat'] = texto_mat(fila.get('mat', fila.get('MAT')))
+    fila['activo'] = esta_activo(fila.get('activo')) if 'activo' in usadas else True
+    return fila
+
+
+def regla_cliente(id_cliente):
+    """Documentos que exige el cliente: (requiere_oc, requiere_plantilla), o None si el cliente no tiene reglas."""
+    r = requests.get(f'{SUPABASE_URL}/rest/v1/reglas_documentos',
+                     params={'select': 'oc,plantilla', 'id_cliente': f'eq.{id_cliente}', 'limit': 1},
+                     headers=sb_headers(), timeout=15)
+    r.raise_for_status()
+    filas = r.json()
+    if not filas:
+        return None
+    return es_si(filas[0].get('oc')), es_si(filas[0].get('plantilla'))
+
+
+_avisos_config = {}
+
+
+def avisar_cliente_incompleto(id_cliente, cliente, solicitante, faltantes):
+    """Avisa por correo a la administradora (una vez cada 6 horas por cliente) que a un cliente le falta configuración."""
+    clave = (id_cliente, tuple(sorted(faltantes)))
+    t = time.time()
+    if t - _avisos_config.get(clave, 0) < 6 * 3600 or not BREVO_API_KEY:
+        return
+    _avisos_config[clave] = t
+    detalle = {'mat': 'no tiene <b>MAT</b> (columna MAT de la tabla <i>clientes_por_solicitante</i>)',
+               'reglas': 'no tiene <b>reglas de documentos</b> (una fila con su <i>id_cliente</i> en la tabla <i>reglas_documentos</i>)'}
+    lista = ''.join(f'<li>{detalle[x]}</li>' for x in faltantes)
+    cuerpo = (f'<p>Un solicitante intentó enviar una solicitud para un cliente que no está completamente configurado en Supabase:</p>'
+              f'<p><b>Cliente:</b> {html.escape(cliente or "")} ({html.escape(id_cliente)})<br>'
+              f'<b>Solicitante:</b> {html.escape(solicitante or "")}</p><p>Le falta:</p><ul>{lista}</ul>'
+              f'<p>Mientras tanto, el portal no le permite enviar solicitudes para ese cliente.</p>')
+    for destino in [x.strip() for x in NOTIFY_EMAIL.split(',') if x.strip()]:
+        try:
+            enviar_correo_brevo(destino, f'Falta configurar el cliente {id_cliente}', cuerpo)
+        except Exception as ex:
+            log.error('No se pudo avisar a %s de la configuración incompleta de %s: %s', destino, id_cliente, ex)
+
+
+def guardar_lineas(sol_id, lineas):
+    """Guarda el detalle de las líneas (lo que el script de SAP necesita para crear el pedido). Reintentar no duplica."""
+    if not lineas:
+        return True
+    filas = [{**l, 'sol_id': sol_id} for l in lineas]
+    r = requests.post(f'{SUPABASE_URL}/rest/v1/{LINEAS_TABLE}', params={'on_conflict': 'sol_id,linea'},
+                      headers=sb_headers({'Prefer': 'resolution=merge-duplicates,return=minimal'}), json=filas, timeout=15)
+    if r.status_code in (200, 201, 204):
+        return True
+    log.error('No se guardaron las líneas de %s: %s %s', sol_id, r.status_code, (r.text or '')[:200])
+    return False
+
+
+def insertar_solicitud(fila, extras):
+    """Inserta la solicitud. Si Supabase dice que una columna opcional todavía no existe, la quita y reintenta."""
+    extras = dict(extras)
+    r = None
+    for _ in range(len(extras) + 1):
+        r = requests.post(f'{SUPABASE_URL}/rest/v1/{SUPABASE_TABLE}', headers=sb_headers({'Prefer': 'return=minimal'}),
+                          json={**fila, **extras}, timeout=15)
+        if r.status_code != 400 or not extras:
+            return r
+        texto = r.text or ''
+        m = re.search(r"'([a-z_]+)' column", texto)
+        columna = m.group(1) if m and m.group(1) in extras else next((k for k in extras if k in texto), None)
+        if columna is None:
+            return r
+        log.warning('Falta la columna %s en Supabase; se guarda sin ese dato', columna)
+        extras.pop(columna)
+    return r
+
+
+@app.route('/avisos/cliente-incompleto', methods=['POST'])
+@protegido()
+def aviso_cliente_incompleto():
+    """El portal avisa aquí cuando alguien elige un cliente sin MAT o sin reglas; se envía un correo a la administradora."""
+    if g.usuario is None:
+        return error('Debes iniciar sesión.', 401)
+    if g.usuario['visor']:
+        return error('Tu usuario es solo de consulta.', 403)
+    if not dentro_del_limite(f'cfg:{ip_cliente()}', 20, 3600):
+        return error('Demasiados avisos. Intenta más tarde.', 429)
+    id_cliente = limpiar((request.get_json(silent=True) or {}).get('id_cliente'), 40)
+    try:
+        fila = cliente_del_usuario(g.usuario['nombre'], id_cliente)
+        if not fila:
+            return error('Ese cliente no está asignado a tu usuario.', 403)
+        regla = regla_cliente(id_cliente)
+    except Exception as ex:
+        log.error('Aviso de configuración: no se pudo leer el cliente %s: %s', id_cliente, ex)
+        return error('No se pudo validar el cliente.', 502)
+    faltantes = [x for x, falta in (('mat', not fila.get('mat')), ('reglas', regla is None)) if falta]
+    if faltantes:
+        avisar_cliente_incompleto(id_cliente, limpiar(fila.get('nombre_cliente'), 200), g.usuario['nombre'], faltantes)
+    return jsonify({'ok': True, 'avisado': bool(faltantes), 'faltan': faltantes}), 200
+
+
+# ─── LECTURA FLEXIBLE DE SUPABASE Y CONFIGURACIÓN QUE SE ADMINISTRA DESDE LAS TABLAS ──────────────
+_columnas_ok = {}
+
+
+def esta_activo(valor):
+    """Una columna 'activo' vacía cuenta como activa; solo 'No' (u otro valor negativo) desactiva."""
+    if valor is None or str(valor).strip() == '':
+        return True
+    return es_si(valor)
+
+
+def consulta_con_opcionales(tabla, params, base, grupos, tolerar_404=False):
+    """Lee una tabla pidiendo las columnas base y, si existen, las opcionales. Cada grupo son nombres alternativos de
+    una misma columna (por ejemplo mat o MAT). Devuelve (filas, columnas_opcionales_usadas). Recuerda 5 minutos cuál
+    combinación funcionó; después vuelve a probar, para notar columnas nuevas que agregues en Supabase."""
+    from itertools import product
+    url = f'{SUPABASE_URL}/rest/v1/{tabla}'
+    clave = (tabla, base, tuple(tuple(g) for g in grupos))
+    combos = list(product(*[tuple(g) + (None,) for g in grupos]))
+    previo = _columnas_ok.get(clave)
+    if previo and time.time() - previo[1] < 300 and previo[0] in combos:
+        combos = [previo[0]]
+    ultimo = None
+    for combo in combos:
+        columnas = base + ''.join(f',{c}' for c in combo if c)
+        r = requests.get(url, params={**params, 'select': columnas}, headers=sb_headers(), timeout=15)
+        if r.status_code == 404 and tolerar_404:
+            return None, ()
+        if r.status_code == 400:
+            ultimo = r
+            continue
+        r.raise_for_status()
+        _columnas_ok[clave] = (combo, time.time())
+        return r.json(), tuple(c for c in combo if c)
+    if previo:  # la combinación recordada dejó de funcionar: se vuelve a probar todo desde cero
+        _columnas_ok.pop(clave, None)
+        return consulta_con_opcionales(tabla, params, base, grupos, tolerar_404)
+    ultimo.raise_for_status()
+
+
+_cache_dinamica = {'t': 0.0, 'datos': None}
+
+
+def config_dinamica():
+    """Sociedades, relación empresa→sociedad y tipos de documento. Salen de Supabase (empresas.sociedad y la tabla
+    tipos_documento); si todavía no existen se usan los valores de respaldo. Se guardan 60 s en memoria."""
+    if _cache_dinamica['datos'] and time.time() - _cache_dinamica['t'] < 60:
+        return _cache_dinamica['datos']
+    mapa, sociedades, tipos = dict(EMPRESA_SOCIEDAD_DEFECTO), list(SOCIEDADES), list(TIPOS_DOC)
+    try:
+        filas, usadas = consulta_con_opcionales('empresas', {'limit': 200}, 'nombre,activo', [('sociedad',)])
+        if 'sociedad' in usadas:
+            mapa = {}
+            for f in filas:
+                nombre, soc = str(f.get('nombre') or '').strip(), str(f.get('sociedad') or '').strip()
+                if not soc and nombre in SOCIEDADES:
+                    soc = nombre        # la empresa se llama igual que su sociedad y la columna quedó vacía
+                if nombre and soc and esta_activo(f.get('activo')):
+                    mapa[nombre] = soc
+            if mapa:
+                sociedades = list(dict.fromkeys(mapa.values()))
+            else:       # la columna existe pero está vacía: se mantienen los valores de respaldo (igual que el portal)
+                mapa, sociedades = dict(EMPRESA_SOCIEDAD_DEFECTO), list(SOCIEDADES)
+                log.warning('Configuración: empresas.sociedad está vacía; se usan las sociedades de respaldo.')
+    except Exception as ex:
+        log.error('Configuración: no se pudo leer empresas (se usan los valores de respaldo): %s', ex)
+    try:
+        filas, usadas = consulta_con_opcionales('tipos_documento', {'limit': 200}, 'nombre,activo', [('orden',)], tolerar_404=True)
+        if filas is not None:
+            activos = [f for f in filas if str(f.get('nombre') or '').strip() and esta_activo(f.get('activo'))]
+            if 'orden' in usadas:
+                activos.sort(key=lambda f: (f.get('orden') is None, f.get('orden') or 0))
+            if activos:
+                tipos = [str(f['nombre']).strip() for f in activos]
+    except Exception as ex:
+        log.error('Configuración: no se pudo leer tipos_documento (se usan los valores de respaldo): %s', ex)
+    datos = {'mapa': mapa, 'sociedades': sociedades, 'tipos_doc': tipos}
+    _cache_dinamica.update({'t': time.time(), 'datos': datos})
+    return datos
+
+
+def preparar_adjuntos(archivos):
+    """Devuelve (lista_para_brevo, mensaje_de_error). Valida cantidad, tamaño y tipo."""
+    if not isinstance(archivos, list):
+        return [], 'Formato de archivos inválido.'
+    if len(archivos) > MAX_ARCHIVOS:
+        return [], f'Demasiados archivos (máximo {MAX_ARCHIVOS}).'
+    salida, total = [], 0
+    for a in archivos:
+        if not isinstance(a, dict):
+            return [], 'Formato de archivos inválido.'
+        b64 = a.get('base64') or ''
+        if not b64:
+            continue
+        nombre = nombre_seguro(a.get('nombre'))
+        ext = os.path.splitext(nombre)[1].lower()
+        if ext not in EXT_PERMITIDAS:
+            return [], f'Tipo de archivo no permitido: {nombre}. Solo se aceptan PDF y Excel.'
+        if ',' in b64:
+            b64 = b64.split(',', 1)[1]
+        b64 = re.sub(r'\s+', '', b64)
+        try:
+            contenido = base64.b64decode(b64, validate=True)
+        except Exception:
+            return [], f'El archivo {nombre} está dañado o incompleto.'
+        if len(contenido) > MAX_BYTES_ARCHIVO:
+            return [], f'El archivo {nombre} es demasiado grande.'
+        if not firma_valida(ext, contenido):
+            return [], f'El archivo {nombre} no parece ser un {ext[1:].upper()} válido.'
+        total += len(contenido)
+        if total > MAX_BYTES_TOTAL:
+            return [], 'Los archivos juntos pesan demasiado. Reduce o comprime algunos.'
+        salida.append({'name': nombre, 'content': b64})
+    return salida, None
+
+
+# ─── ERRORES: siempre en JSON y sin datos internos ───────────────────────────
+@app.errorhandler(413)
+def demasiado_grande(_e):
+    return error('Los archivos son demasiado grandes. Reduce su tamaño e intenta de nuevo.', 413)
+
+
+@app.errorhandler(Exception)
+def error_general(e):
+    if isinstance(e, HTTPException):
+        return error(e.name, e.code or 500)
+    log.exception('Error no controlado')
+    return error('Error interno del servidor.', 500)
+
+
+# ─── ESTADO DEL SERVIDOR ─────────────────────────────────────────────────────
+@app.route('/', methods=['GET'])
+def home():
+    return jsonify({'status': 'ok', 'servicio': 'Mesa de Facturación Tándem - backend'}), 200
+
+
+@app.route('/health', methods=['GET'])
+def health():
+    """/health = el servidor responde. /health?deep=1 = además toca Supabase (evita que se pause)."""
+    if not request.args.get('deep'):
+        return jsonify({'status': 'ok'}), 200
+    if not sb_configurado():
+        return jsonify({'status': 'degraded', 'db': 'no configurada'}), 503
+    try:
+        r = requests.get(f'{SUPABASE_URL}/rest/v1/empresas', params={'select': 'nombre', 'limit': 1},
+                         headers=sb_headers(), timeout=15)
+        if r.ok:
+            return jsonify({'status': 'ok', 'db': 'ok', 'clave': tipo_clave_supabase(),
+                            'sesion_obligatoria': AUTH_OBLIGATORIA, 'login_listo': auth_configurada(),
+                            'sap_activado': bool(SAP_AGENT_KEY)}), 200
+        log.error('Health: Supabase respondió %s', r.status_code)
+    except Exception as e:
+        log.error('Health: no se pudo contactar Supabase: %s', e)
+    return jsonify({'status': 'degraded', 'db': 'error'}), 503
+
+
+# ─── RECIBIR SOLICITUD ───────────────────────────────────────────────────────
+@app.route('/solicitud', methods=['POST'])
+@protegido()
+def recibir_solicitud():
+    if g.usuario is not None and g.usuario['visor']:
+        return error('Tu usuario es solo de consulta: no puede crear solicitudes.', 403)
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return error('Datos incompletos.', 400)
+
+    sol_id = limpiar(data.get('sol_id'), 40)
+    if not SOL_ID_RE.match(sol_id):
+        return error('Código de solicitud inválido.', 400)
+
+    solicitante = limpiar(data.get('solicitante'), 120)
+    correo_sol = limpiar(data.get('correo_sol'), 120)
+    cliente = limpiar(data.get('cliente'), 200)
+    id_cliente = limpiar(data.get('id_cliente'), 40)
+    empresa = limpiar(data.get('empresa'), 80)
+    tipo_doc = limpiar(data.get('tipo_doc'), 40)
+    sociedad = limpiar(data.get('sociedad'), 60)
+    documentos_info = limpiar(data.get('documentos_info') or data.get('documentos'), 300)
+    notas = limpiar(data.get('notas'), 1500)
+    fecha_hora = limpiar(data.get('fecha_hora'), 40) or ahora()
+    montos = {k: v for k, v in (('monto_total', a_monto(data.get('monto_total'))),
+                                ('monto_sin_igv', a_monto(data.get('monto_sin_igv')))) if v is not None}
+    moneda = a_moneda(data.get('moneda'))
+    oc_numero = limpiar(data.get('oc_numero'), 120)
+    credito = limpiar(data.get('credito'), 20)
+    cebe = limpiar(data.get('cebe'), 20)
+    lineas = limpiar_lineas(data.get('lineas'))
+
+    if not solicitante or not cliente or not id_cliente:
+        return error('Faltan datos obligatorios (solicitante o cliente).', 400)
+
+    # Con sesión iniciada, la identidad, el cliente y el MAT salen de la base de datos, no del navegador.
+    mat = ''
+    if g.usuario is not None:
+        cfg = config_dinamica()
+        if tipo_doc not in cfg['tipos_doc'] or sociedad not in cfg['sociedades']:
+            return error('Tipo de documento o sociedad no válidos.', 400)
+        try:
+            fila_cli = cliente_del_usuario(g.usuario['nombre'], id_cliente)
+            regla = regla_cliente(id_cliente) if fila_cli else None
+        except Exception as ex:
+            log.error('No se pudo validar el cliente %s de %s: %s', id_cliente, g.usuario['nombre'], ex)
+            return error('No se pudo validar el cliente. Intenta de nuevo en un minuto.', 502)
+        if not fila_cli:
+            return error('Ese cliente no está asignado a tu usuario.', 403)
+        if not fila_cli.get('activo', True):
+            return error('Este cliente está desactivado. Avisa a la administradora.', 403)
+        solicitante = limpiar(g.usuario['nombre'], 120)
+        correo_sol = limpiar(g.usuario['correo'], 120)
+        cliente = limpiar(fila_cli.get('nombre_cliente'), 200)
+        empresa = limpiar(fila_cli.get('empresa'), 80)
+        mat = texto_mat(fila_cli.get('mat'))
+        faltantes = [x for x, falta in (('mat', not mat), ('reglas', regla is None)) if falta]
+        if faltantes:
+            avisar_cliente_incompleto(id_cliente, cliente, solicitante, faltantes)
+            if 'mat' in faltantes:
+                return error('Este cliente todavía no tiene MAT configurado. Ya se avisó a la administradora; '
+                             'no se puede enviar hasta que lo configure.', 422)
+            return error('Este cliente todavía no tiene reglas de documentos configuradas. Ya se avisó a la administradora; '
+                         'no se puede enviar hasta que lo configure.', 422)
+        requiere_oc, requiere_plantilla = regla
+        if requiere_oc:
+            if not oc_numero or oc_numero.upper() == 'SIN OC':
+                return error('No se pudo identificar el N.º de OC. Sube de nuevo una OC con texto legible.', 422)
+        else:
+            # El cliente no tiene la OC como documento obligatorio, pero si la plantilla trae una OC en su celda, se respeta.
+            oc_numero = oc_numero if (oc_numero and oc_numero.upper() != 'SIN OC') else 'SIN OC'
+        if requiere_plantilla and not credito:
+            return error('No se pudo leer el crédito (celda D8) de la plantilla. Vuelve a subirla.', 422)
+        if not requiere_plantilla:
+            credito = ''
+            cebe = ''
+            lineas = []   # sin plantilla no hay detalle de líneas
+
+    adjuntos, problema = preparar_adjuntos(data.get('archivos', []))
+    if problema:
+        return error(problema, 400)
+
+    if not BREVO_API_KEY:
+        log.error('Falta BREVO_API_KEY en Render → Environment')
+        return error('El servidor no tiene configurado el envío de correo. Avisa a la administradora.', 500)
+
+    # 1) Guardar en Supabase. Si falla, igual se envía el correo y se avisa con un mensaje claro.
+    aviso = None
+    if sb_configurado():
+        try:
+            ya_existe = False
+            r_chk = requests.get(f'{SUPABASE_URL}/rest/v1/{SUPABASE_TABLE}',
+                                 params={'select': 'sol_id', 'sol_id': f'eq.{sol_id}', 'limit': 1},
+                                 headers=sb_headers(), timeout=15)
+            if r_chk.ok and r_chk.json():
+                ya_existe = True  # reintento del mismo envío: no se duplica el registro
+            if not ya_existe:
+                fila = {
+                    'sol_id': sol_id, 'solicitante': solicitante, 'correo_solicitante': correo_sol,
+                    'cliente': cliente, 'id_cliente': id_cliente, 'empresa': empresa,
+                    'tipo_doc': tipo_doc, 'sociedad': sociedad, 'documentos': documentos_info,
+                    'notas': notas, 'estado': 'Pendiente',
+                }
+                extras = dict(montos)
+                if montos and moneda:
+                    extras['moneda'] = moneda
+                for clave, valor in (('oc_numero', oc_numero), ('credito', credito), ('mat', mat), ('cebe', cebe)):
+                    if valor:
+                        extras[clave] = valor
+                # Texto de la descripción del servicio (para «Mis solicitudes»): queda guardado aunque luego se limpie el detalle de líneas
+                desc = ' · '.join(t for t in (' '.join(x for x in (l.get('glosa'), l.get('glosa2')) if x).strip() for l in lineas) if t)
+                if desc:
+                    extras['descripcion'] = desc[:600]
+                r_db = insertar_solicitud(fila, extras)
+                if r_db.status_code not in (200, 201, 204, 409):  # 409 = ya existía (carrera entre dos envíos)
+                    log.error('Supabase no guardó %s: %s %s', sol_id, r_db.status_code, r_db.text[:300])
+                    aviso = 'No se pudo guardar en el sistema de seguimiento.'
+            if lineas:
+                try:
+                    guardar_lineas(sol_id, lineas)   # si la tabla aún no existe solo se deja constancia en el registro del servidor
+                except Exception as ex:
+                    log.error('No se pudieron guardar las líneas de %s: %s', sol_id, ex)
+        except Exception as e:
+            log.error('No se pudo contactar Supabase al guardar %s: %s', sol_id, e)
+            aviso = 'No se pudo guardar en el sistema de seguimiento.'
+    else:
+        log.error('Falta SUPABASE_URL / SUPABASE_KEY en Render → Environment')
+        aviso = 'No se pudo guardar en el sistema de seguimiento.'
+
+    # 2) Enviar el correo con adjuntos por Brevo. Es el único medio que lleva los documentos:
+    #    si falla se responde con error para que el portal permita reintentar (el reintento no duplica el registro).
+    e = html.escape
+    cuerpo = f"""
+    <h2>Nueva solicitud de facturación</h2>
+    <p><b>Código:</b> {e(sol_id)}</p>
+    <p><b>Solicitante:</b> {e(solicitante)} ({e(correo_sol)})</p>
+    <p><b>Empresa:</b> {e(empresa)}</p>
+    <p><b>Cliente:</b> {e(cliente)} ({e(id_cliente)})</p>
+    <p><b>Tipo de documento:</b> {e(tipo_doc)}</p>
+    <p><b>Sociedad:</b> {e(sociedad)}</p>
+    <p><b>ID de cliente (ENG):</b> {e(id_cliente)} &nbsp;|&nbsp; <b>N.º de OC:</b> {e(oc_numero) or '—'} &nbsp;|&nbsp; <b>Crédito:</b> {e(credito) or '—'} &nbsp;|&nbsp; <b>MAT:</b> {e(mat) or '—'}</p>
+    <p><b>Monto:</b> {e(('%s %s con IGV' % (moneda or 'PEN', format(montos['monto_total'], ',.2f')))) if 'monto_total' in montos else '—'}</p>
+    <p><b>Sustentos incluidos:</b> {e(documentos_info)}</p>
+    <p><b>Notas:</b> {e(notas) or '—'}</p>
+    <p><b>Fecha y hora de recepción:</b> {e(fecha_hora)}</p>
+    """
+    destinatarios = [{'email': x.strip()} for x in NOTIFY_EMAIL.split(',') if x.strip()]
+    payload = {
+        'sender': {'name': SENDER_NAME, 'email': SENDER_EMAIL},
+        'to': destinatarios,
+        'subject': f'Nueva solicitud de facturación: {sol_id} — {cliente}',
+        'htmlContent': cuerpo,
+    }
+    if adjuntos:
+        payload['attachment'] = adjuntos
+
+    try:
+        r = requests.post('https://api.brevo.com/v3/smtp/email',
+                          headers={'api-key': BREVO_API_KEY, 'Content-Type': 'application/json', 'Accept': 'application/json'},
+                          json=payload, timeout=40)
+    except Exception as ex:
+        log.error('No se pudo contactar a Brevo para %s: %s', sol_id, ex)
+        return error('No se pudo enviar el correo al equipo de facturación. Intenta de nuevo en un minuto.', 502)
+
+    if r.status_code not in (200, 201):
+        log.error('Brevo rechazó %s: %s %s', sol_id, r.status_code, r.text[:300])
+        return error('No se pudo enviar el correo al equipo de facturación. Intenta de nuevo en un minuto.', 502)
+
+    return jsonify({'ok': True, 'sol_id': sol_id, 'aviso': aviso}), 200
+
+
+# ─── CONFIGURACIÓN PARA EL PORTAL (solicitantes, clientes, reglas) ────────────
+@app.route('/config', methods=['GET'])
+@protegido()
+def obtener_config():
+    if not sb_configurado():
+        log.error('Falta SUPABASE_URL / SUPABASE_KEY en Render → Environment')
+        return error('Base de datos no configurada.', 500)
+
+    def sb_get(tabla, select, tolerar_400=False):
+        r = requests.get(f'{SUPABASE_URL}/rest/v1/{tabla}', params={'select': select, 'limit': 1000},
+                         headers=sb_headers(), timeout=15)
+        if tolerar_400 and r.status_code == 400:
+            return None
+        r.raise_for_status()
+        return r.json()
+
+    try:
+        solicitantes = sb_get('solicitantes', 'nombre,activo,correo')
+        empresas = sb_get('empresas', 'nombre,activo')
+        clientes, usadas_cli = consulta_con_opcionales('clientes_por_solicitante', {'limit': 1000},
+                                                       'solicitante,nombre_cliente,id_cliente,empresa', [('mat', 'MAT'), ('activo',)])
+        if 'activo' in usadas_cli:   # los clientes desactivados no se ofrecen en el portal
+            clientes = [c for c in clientes if esta_activo(c.get('activo'))]
+        cfg = config_dinamica()
+        reglas = sb_get('reglas_documentos', 'id_cliente,nombre_cliente,plantilla,oc,hes,acta_conformidad,'
+                                              'excel_liquidacion,aceptacion_servicio,cdr,adicionales,notas')
+    except Exception as ex:
+        log.error('/config: no se pudo leer Supabase: %s', ex)
+        return error('No se pudo leer la configuración. Intenta de nuevo en unos minutos.', 502)
+
+    # Con sesión iniciada, cada persona recibe solo lo suyo: sus clientes y las reglas de esos clientes.
+    if g.usuario is not None:
+        clientes = [c for c in clientes if c['solicitante'] == g.usuario['nombre']]
+        ids = {c['id_cliente'] for c in clientes}
+        reglas = [r for r in reglas if r['id_cliente'] in ids]
+        solicitantes = [x for x in solicitantes if (x.get('correo') or '').strip().lower() == g.usuario['correo']]
+
+    return jsonify({
+        'solicitantes': [[r['nombre'], r['activo'], r['correo']] for r in solicitantes],
+        'empresas': [[r['nombre'], r['activo']] for r in empresas],
+        'sociedades': cfg['sociedades'],
+        'empresa_sociedad': cfg['mapa'],
+        'tipos_documento': cfg['tipos_doc'],
+        'clientes': [[r['solicitante'], r['nombre_cliente'], r['id_cliente'], r['empresa'], texto_mat(r.get('mat', r.get('MAT'))) or None] for r in clientes],
+        'reglas': [[r['id_cliente'], r['nombre_cliente'], r['plantilla'], r['oc'], r['hes'],
+                    r['acta_conformidad'], r['excel_liquidacion'], r['aceptacion_servicio'],
+                    r['cdr'], r['adicionales'], r['notas']] for r in reglas],
+    }), 200
+
+
+# ─── LISTAR SOLICITUDES (Mis solicitudes / Panel) ────────────────────────────
+@app.route('/solicitudes', methods=['GET'])
+@protegido()
+def listar_solicitudes():
+    if not sb_configurado():
+        log.error('Falta SUPABASE_URL / SUPABASE_KEY en Render → Environment')
+        return error('Base de datos no configurada.', 500)
+    params = {'select': '*', 'order': 'fecha_solicitud.desc', 'limit': 500}
+    if g.usuario is not None and not g.usuario['admin'] and not g.usuario['visor']:
+        params['solicitante'] = f'eq.{g.usuario["nombre"]}'  # cada persona ve solo sus solicitudes
+    try:
+        r = requests.get(f'{SUPABASE_URL}/rest/v1/{SUPABASE_TABLE}', params=params,
+                         headers=sb_headers(), timeout=15)
+    except Exception as ex:
+        log.error('/solicitudes: no se pudo contactar Supabase: %s', ex)
+        return error('No se pudo leer las solicitudes. Intenta de nuevo en unos minutos.', 502)
+    if not r.ok:
+        log.error('/solicitudes: Supabase respondió %s %s', r.status_code, r.text[:300])
+        return error('No se pudo leer las solicitudes. Intenta de nuevo en unos minutos.', 502)
+    return jsonify(r.json()), 200
+
+
+# ─── CAMBIAR ESTADO (Panel de Facturación) ───────────────────────────────────
+def _leer_fila(sol_id):
+    """Devuelve (fila|None, nivel). El nivel indica qué columnas existen en Supabase:
+    'completo' (fechas + actualizado_por), 'fechas' o 'basico' (solo estado y fecha_respuesta)."""
+    url = f'{SUPABASE_URL}/rest/v1/{SUPABASE_TABLE}'
+    niveles = (('completo', 'sol_id,estado,fecha_facturado,fecha_envio,actualizado_por'),
+               ('fechas', 'sol_id,estado,fecha_facturado,fecha_envio'),
+               ('basico', 'sol_id,estado'))
+    for nivel, columnas in niveles:
+        r = requests.get(url, params={'select': columnas, 'sol_id': f'eq.{sol_id}', 'limit': 1},
+                         headers=sb_headers(), timeout=15)
+        if r.status_code == 400 and nivel != 'basico':
+            continue  # esas columnas todavía no existen: se prueba con menos
+        r.raise_for_status()
+        filas = r.json()
+        return (filas[0] if filas else None), nivel
+
+
+@app.route('/solicitudes/<sol_id>/estado', methods=['POST'])
+@protegido(solo_admin=True)
+def actualizar_estado(sol_id):
+    if not sb_configurado():
+        log.error('Falta SUPABASE_URL / SUPABASE_KEY en Render → Environment')
+        return error('Base de datos no configurada.', 500)
+    if not SOL_ID_RE.match(sol_id):
+        return error('Código de solicitud inválido.', 400)
+
+    data = request.get_json(silent=True) or {}
+    nuevo = limpiar(data.get('estado'), 20)
+    if nuevo not in ESTADOS_VALIDOS:
+        return error('Estado no válido.', 400)
+
+    try:
+        fila, nivel = _leer_fila(sol_id)
+        if fila is None:
+            return error('No se encontró la solicitud.', 404)
+
+        # El estado solo avanza: Pendiente → Facturado → Enviado. No se puede retroceder ni saltar un paso.
+        actual = fila.get('estado') if fila.get('estado') in ESTADOS_VALIDOS else 'Pendiente'
+        if nuevo == actual:
+            return jsonify({'ok': True}), 200
+        if ESTADOS_VALIDOS.index(nuevo) < ESTADOS_VALIDOS.index(actual):
+            return error(f'No se puede volver de «{actual}» a «{nuevo}»: el estado solo avanza.', 409)
+        if ESTADOS_VALIDOS.index(nuevo) > ESTADOS_VALIDOS.index(actual) + 1:
+            return error(f'Primero marca «{ESTADOS_VALIDOS[ESTADOS_VALIDOS.index(actual) + 1]}».', 409)
+
+        t = ahora()  # la hora la pone el servidor, no el navegador
+        if nivel != 'basico':
+            if nuevo == 'Pendiente':
+                body = {'estado': nuevo, 'fecha_respuesta': None, 'fecha_facturado': None, 'fecha_envio': None}
+            elif nuevo == 'Facturado':
+                body = {'estado': nuevo, 'fecha_respuesta': t, 'fecha_facturado': t, 'fecha_envio': None}
+            else:  # Enviado
+                body = {'estado': nuevo, 'fecha_respuesta': t, 'fecha_envio': t,
+                        'fecha_facturado': fila.get('fecha_facturado') or t}
+            if nivel == 'completo':
+                body['actualizado_por'] = g.usuario['nombre'] if g.usuario is not None else None
+        else:
+            body = {'estado': nuevo, 'fecha_respuesta': None if nuevo == 'Pendiente' else t}
+
+        r = requests.patch(f'{SUPABASE_URL}/rest/v1/{SUPABASE_TABLE}', params={'sol_id': f'eq.{sol_id}'},
+                           headers=sb_headers({'Prefer': 'return=minimal'}), json=body, timeout=15)
+    except Exception as ex:
+        log.error('Estado de %s: no se pudo contactar Supabase: %s', sol_id, ex)
+        return error('No se pudo guardar el cambio. Intenta de nuevo en unos minutos.', 502)
+
+    if not r.ok:
+        log.error('Estado de %s: Supabase respondió %s %s', sol_id, r.status_code, r.text[:300])
+        return error('No se pudo guardar el cambio. Intenta de nuevo en unos minutos.', 502)
+    return jsonify({'ok': True}), 200
+
+
+
+# ─── PEDIDO Y FACTURA SD (los escribe la administradora desde su Panel o el script de SAP) ──────
+def _patch_solicitud(sol_id, cambios):
+    """Actualiza la solicitud. Devuelve (ok, mensaje, codigo). Si faltan las columnas de SAP en Supabase lo dice claro."""
+    try:
+        r = requests.patch(f'{SUPABASE_URL}/rest/v1/{SUPABASE_TABLE}', params={'sol_id': f'eq.{sol_id}'},
+                           headers=sb_headers({'Prefer': 'return=minimal'}), json=cambios, timeout=15)
+    except Exception as ex:
+        log.error('SAP %s: no se pudo contactar Supabase: %s', sol_id, ex)
+        return False, 'No se pudo guardar el cambio. Intenta de nuevo en unos minutos.', 502
+    if r.status_code == 400 and 'column' in (r.text or '').lower():
+        log.error('SAP %s: faltan columnas en Supabase: %s', sol_id, (r.text or '')[:200])
+        return False, 'Faltan las columnas de SAP en Supabase. Ejecuta el archivo ACTUALIZAR_SUPABASE_sap.sql.', 409
+    if not r.ok:
+        log.error('SAP %s: Supabase respondió %s %s', sol_id, r.status_code, (r.text or '')[:300])
+        return False, 'No se pudo guardar el cambio. Intenta de nuevo en unos minutos.', 502
+    return True, '', 200
+
+
+@app.route('/solicitudes/<sol_id>/sap', methods=['POST'])
+@protegido(solo_admin=True)
+def actualizar_sap(sol_id):
+    """La administradora anota a mano el pedido (2…/6…) y la factura SD (9…), autoriza un reproceso o pide reintentar."""
+    if not sb_configurado():
+        return error('Base de datos no configurada.', 500)
+    if not SOL_ID_RE.match(sol_id):
+        return error('Código de solicitud inválido.', 400)
+    data = request.get_json(silent=True) or {}
+    cambios = {}
+    if 'pedido_sap' in data:
+        p = normalizar_doc(data.get('pedido_sap'))
+        if p and not PEDIDO_RE.match(p):
+            return error('El n.º de pedido debe llevar solo dígitos (entre 5 y 12).', 400)
+        cambios['pedido_sap'] = p or None
+        if p:   # anotado a mano: queda como creado para que el script no lo vuelva a crear
+            cambios.update({'estado_sap': 'Creado', 'fecha_pedido_sap': ahora(), 'error_sap': None})
+    if 'factura_numero' in data:
+        n = re.sub(r'\s', '', str(data.get('factura_numero') or '')).upper()
+        if n and not FACTURA_NUM_RE.match(n):
+            return error('El n.º de factura solo puede llevar letras, números y guiones (por ejemplo F001-00001234).', 400)
+        cambios['factura_numero'] = n or None
+    if 'factura_sd' in data:
+        f = normalizar_doc(data.get('factura_sd'))
+        if f and not FACTURA_SD_RE.match(f):
+            return error('La factura SD debe empezar con 9 y llevar solo dígitos.', 400)
+        cambios['factura_sd'] = f or None
+    if 'autoriza_reproceso' in data:
+        cambios['autoriza_reproceso'] = data.get('autoriza_reproceso') is True
+    if data.get('reintentar') is True:
+        cambios.update({'estado_sap': None, 'error_sap': None})
+    if not cambios:
+        return error('No hay nada que guardar.', 400)
+    ok, mensaje, codigo = _patch_solicitud(sol_id, cambios)
+    return (jsonify({'ok': True}), 200) if ok else error(mensaje, codigo)
+
+
+# ─── CONEXIÓN CON EL SCRIPT DE SAP (corre en el computador de la administradora; entra con una llave aparte) ──
+def agente(fn):
+    """Protege las rutas /sap/*: solo quien tenga la llave SAP_AGENT_KEY (Render → Environment)."""
+    @wraps(fn)
+    def envoltura(*args, **kwargs):
+        if len(SAP_AGENT_KEY) < 32:
+            return error('La conexión con SAP no está activada en el servidor.', 503)
+        if not sb_configurado():
+            return error('Base de datos no configurada.', 500)
+        clave = request.headers.get('X-Agent-Key', '')
+        if not hmac.compare_digest(clave.encode('utf-8'), SAP_AGENT_KEY.encode('utf-8')):
+            if not dentro_del_limite(f'agente:{ip_cliente()}', 10, 600):
+                return error('Demasiados intentos. Espera unos minutos.', 429)
+            return error('No autorizado.', 401)
+        return fn(*args, **kwargs)
+    return envoltura
+
+
+@app.route('/sap/pendientes', methods=['GET'])
+@agente
+def sap_pendientes():
+    """Solicitudes que el script de SAP todavía no procesó, con el detalle de sus líneas (las más antiguas primero)."""
+    try:
+        limite = min(max(int(request.args.get('limite', 20)), 1), 50)
+    except ValueError:
+        limite = 20
+    try:
+        r = requests.get(f'{SUPABASE_URL}/rest/v1/{SUPABASE_TABLE}',
+                         params={'select': '*', 'estado': 'eq.Pendiente', 'estado_sap': 'is.null',
+                                 'order': 'fecha_solicitud.asc', 'limit': limite}, headers=sb_headers(), timeout=20)
+        if r.status_code == 400:
+            return error('Faltan las columnas de SAP en Supabase. Ejecuta el archivo ACTUALIZAR_SUPABASE_sap.sql.', 409)
+        r.raise_for_status()
+        filas = r.json()
+        por_sol = {}
+        ids = [f['sol_id'] for f in filas if SOL_ID_RE.match(str(f.get('sol_id', '')))]
+        if ids:
+            rl = requests.get(f'{SUPABASE_URL}/rest/v1/{LINEAS_TABLE}',
+                              params={'select': '*', 'sol_id': 'in.(' + ','.join(ids) + ')', 'order': 'linea.asc'},
+                              headers=sb_headers(), timeout=20)
+            if rl.ok:
+                for l in rl.json():
+                    por_sol.setdefault(l['sol_id'], []).append(l)
+            else:
+                log.error('SAP pendientes: no se pudieron leer las líneas: %s', rl.status_code)
+    except Exception as ex:
+        log.error('SAP pendientes: %s', ex)
+        return error('No se pudo leer las solicitudes. Intenta de nuevo en un momento.', 502)
+    return jsonify({'solicitudes': [{**f, 'lineas': por_sol.get(f['sol_id'], [])} for f in filas]}), 200
+
+
+@app.route('/sap/resultado', methods=['POST'])
+@agente
+def sap_resultado():
+    """El script informa qué pasó con una solicitud: Creado (con su n.º de pedido), Error (con el motivo) o Manual (no se automatiza)."""
+    data = request.get_json(silent=True) or {}
+    sol_id = limpiar(data.get('sol_id'), 40)
+    resultado = limpiar(data.get('resultado'), 12)
+    if not SOL_ID_RE.match(sol_id) or resultado not in RESULTADOS_SAP:
+        return error('Datos inválidos.', 400)
+    cambios = {'estado_sap': resultado, 'error_sap': limpiar(data.get('error'), 300) or None}
+    if resultado == 'Creado':
+        p = normalizar_doc(data.get('pedido_sap'))
+        if not PEDIDO_RE.match(p):
+            return error('El n.º de pedido debe empezar con 2 (factura) o 6 (nota de crédito).', 400)
+        cambios.update({'pedido_sap': p, 'fecha_pedido_sap': ahora(), 'error_sap': None})
+    ok, mensaje, codigo = _patch_solicitud(sol_id, cambios)
+    return (jsonify({'ok': True}), 200) if ok else error(mensaje, codigo)
+
+
+@app.route('/sap/limpiar', methods=['POST'])
+@agente
+def sap_limpiar():
+    """Borra el detalle de las líneas de los pedidos creados hace más de RETENCION_DIAS_LINEAS días."""
+    limite = (datetime.now(timezone.utc) - timedelta(days=RETENCION_DIAS_LINEAS)).isoformat()
+    try:
+        r = requests.get(f'{SUPABASE_URL}/rest/v1/{SUPABASE_TABLE}',
+                         params={'select': 'sol_id', 'estado_sap': 'eq.Creado', 'fecha_pedido_sap': f'lt.{limite}', 'limit': 500},
+                         headers=sb_headers(), timeout=20)
+        if r.status_code == 400:
+            return error('Faltan las columnas de SAP en Supabase. Ejecuta el archivo ACTUALIZAR_SUPABASE_sap.sql.', 409)
+        r.raise_for_status()
+        ids = [f['sol_id'] for f in r.json() if SOL_ID_RE.match(str(f.get('sol_id', '')))]
+        if ids:
+            rd = requests.delete(f'{SUPABASE_URL}/rest/v1/{LINEAS_TABLE}', params={'sol_id': 'in.(' + ','.join(ids) + ')'},
+                                 headers=sb_headers({'Prefer': 'return=minimal'}), timeout=20)
+            if not rd.ok and rd.status_code != 404:
+                log.error('SAP limpiar: Supabase respondió %s', rd.status_code)
+                return error('No se pudo limpiar. Intenta de nuevo.', 502)
+    except Exception as ex:
+        log.error('SAP limpiar: %s', ex)
+        return error('No se pudo limpiar. Intenta de nuevo.', 502)
+    return jsonify({'ok': True, 'solicitudes_limpiadas': len(ids)}), 200
+
+
+# ─── FACTURACIÓN DE INTERESES (préstamos intercompañía) ──────────────────────
+# Solo la administradora. Ella sube el Excel «Relación de Préstamos Vigentes» en la pestaña Intereses del portal;
+# se guarda un pedido por fila en intereses_pedidos y el script de SAP los crea (ZSIV, material 259).
+# Las equivalencias empresa → org. de ventas / código SAP están en la tabla intereses_empresas (Supabase).
+INT_EMPRESAS = 'intereses_empresas'
+INT_PEDIDOS = 'intereses_pedidos'
+INT_MAX_FILAS = 500
+INT_ESTADOS = ('En proceso', 'Creado', 'Error')
+ORG_VENTAS_RE = re.compile(r'^[A-Z0-9]{4}$')
+CODIGO_SAP_RE = re.compile(r'^\d{5,10}$')
+PERIODO_RE = re.compile(r'^\d{4}-\d{2}-\d{2}$')
+
+
+def norm_empresa(valor):
+    """«Tándem», «TANDEM » y «tandem» son la misma empresa: sin tildes, en mayúsculas y con un solo espacio."""
+    t = unicodedata.normalize('NFKD', str(valor or ''))
+    t = ''.join(c for c in t if not unicodedata.combining(c))
+    return re.sub(r'\s+', ' ', t).strip().upper()
+
+
+def solo_administradora(fn):
+    """Más estricto que protegido(solo_admin=True): exige sesión iniciada aunque el portal esté en modo transición."""
+    @wraps(fn)
+    def envoltura(*args, **kwargs):
+        if g.usuario is None:
+            return error('Debes iniciar sesión.', 401)
+        if not g.usuario['admin']:
+            return error('Esta opción es solo para la administradora.', 403)
+        if not sb_configurado():
+            return error('Base de datos no configurada.', 500)
+        return fn(*args, **kwargs)
+    return protegido()(envoltura)
+
+
+def _falta_tabla(r):
+    return r.status_code in (404,) or (r.status_code == 400 and 'relation' in (r.text or '').lower()) or \
+        'PGRST205' in (r.text or '') or 'does not exist' in (r.text or '')
+
+
+AVISO_SQL_INTERESES = 'Faltan las tablas de intereses en Supabase. Ejecuta el archivo ACTUALIZAR_SUPABASE_intereses.sql.'
+
+
+def empresas_intereses():
+    """Lista de equivalencias {nombre_normalizado: {...}}. Lanza LookupError si la tabla no existe."""
+    r = requests.get(f'{SUPABASE_URL}/rest/v1/{INT_EMPRESAS}',
+                     params={'select': 'nombre_excel,org_ventas,codigo_sap,activo', 'limit': 500},
+                     headers=sb_headers(), timeout=15)
+    if _falta_tabla(r):
+        raise LookupError(AVISO_SQL_INTERESES)
+    r.raise_for_status()
+    salida = {}
+    for f in r.json():
+        if not es_si(f.get('activo', 'Si')):
+            continue
+        org = re.sub(r'\s', '', str(f.get('org_ventas') or '')).upper()
+        cod = re.sub(r'\s', '', str(f.get('codigo_sap') or ''))
+        salida[norm_empresa(f.get('nombre_excel'))] = {
+            'nombre': str(f.get('nombre_excel') or '').strip(),
+            'org_ventas': org if ORG_VENTAS_RE.match(org) else '',
+            'codigo_sap': cod if CODIGO_SAP_RE.match(cod) else '',
+            'org_invalida': bool(org) and not ORG_VENTAS_RE.match(org),
+            'codigo_invalido': bool(cod) and not CODIGO_SAP_RE.match(cod),
+        }
+    return salida
+
+
+@app.route('/intereses/config', methods=['GET'])
+@solo_administradora
+def intereses_config():
+    try:
+        emp = empresas_intereses()
+    except LookupError as ex:
+        return error(str(ex), 409)
+    except Exception as ex:
+        log.error('Intereses config: %s', ex)
+        return error('No se pudo leer la configuración de intereses. Intenta de nuevo.', 502)
+    return jsonify({'empresas': list(emp.values())}), 200
+
+
+@app.route('/intereses', methods=['GET'])
+@solo_administradora
+def intereses_listar():
+    try:
+        r = requests.get(f'{SUPABASE_URL}/rest/v1/{INT_PEDIDOS}',
+                         params={'select': '*', 'order': 'periodo.desc,item.asc', 'limit': 3000},
+                         headers=sb_headers(), timeout=20)
+        if _falta_tabla(r):
+            return error(AVISO_SQL_INTERESES, 409)
+        r.raise_for_status()
+    except Exception as ex:
+        log.error('Intereses listar: %s', ex)
+        return error('No se pudo leer los pedidos de intereses. Intenta de nuevo.', 502)
+    return jsonify({'pedidos': r.json()}), 200
+
+
+@app.route('/intereses/lote', methods=['POST'])
+@solo_administradora
+def intereses_lote():
+    """Recibe las filas leídas del Excel. El servidor vuelve a resolver org. de ventas y código SAP desde Supabase
+    (no confía en lo que calculó el navegador). Subir el mismo Excel otra vez no duplica: actualiza lo que aún
+    no se creó y avisa si algo ya creado cambió de importe."""
+    data = request.get_json(silent=True) or {}
+    periodo = limpiar(data.get('periodo'), 10)
+    filas = data.get('filas')
+    if not PERIODO_RE.match(periodo):
+        return error('No se reconoció la fecha de cierre del Excel.', 400)
+    try:
+        datetime.strptime(periodo, '%Y-%m-%d')
+    except ValueError:
+        return error('No se reconoció la fecha de cierre del Excel.', 400)
+    if not isinstance(filas, list) or not filas:
+        return error('El Excel no trae filas para facturar.', 400)
+    if len(filas) > INT_MAX_FILAS:
+        return error(f'Máximo {INT_MAX_FILAS} filas por carga.', 400)
+    try:
+        emp = empresas_intereses()
+    except LookupError as ex:
+        return error(str(ex), 409)
+    except Exception as ex:
+        log.error('Intereses lote (config): %s', ex)
+        return error('No se pudo leer la configuración de intereses. Intenta de nuevo.', 502)
+
+    validas, rechazadas, fuera, en_cero, vistos = [], [], 0, 0, set()
+    for x in filas:
+        if not isinstance(x, dict):
+            continue
+        try:
+            item = int(x.get('item'))
+        except (TypeError, ValueError):
+            rechazadas.append({'item': x.get('item'), 'motivo': 'La fila no tiene n.º de Item.'})
+            continue
+        presta, recibe = limpiar(x.get('presta'), 80), limpiar(x.get('recibe'), 80)
+        importe = a_monto(x.get('importe'))
+        if item in vistos:
+            rechazadas.append({'item': item, 'motivo': 'El Item está repetido en el Excel.'})
+            continue
+        vistos.add(item)
+        e_presta = emp.get(norm_empresa(presta))
+        if not e_presta or not e_presta['org_ventas']:
+            fuera += 1          # la emite otra empresa: no la facturas tú
+            continue
+        if importe is None or importe <= 0:
+            en_cero += 1
+            continue
+        e_recibe = emp.get(norm_empresa(recibe))
+        if not e_recibe or not e_recibe['codigo_sap']:
+            rechazadas.append({'item': item, 'motivo': f'Falta el código SAP de «{recibe}» en intereses_empresas.'})
+            continue
+        if norm_empresa(presta) == norm_empresa(recibe):
+            rechazadas.append({'item': item, 'motivo': 'Presta y Recibe son la misma empresa.'})
+            continue
+        fila_excel = x.get('fila')
+        ya = normalizar_doc(x.get('pedido_sap'))      # n.º de pedido que ya estaba anotado junto a la fila en el Excel
+        if ya and not PEDIDO_RE.match(ya):
+            ya = ''
+        validas.append({'periodo': periodo, 'item': item, 'pedido_previo': ya or None,
+                        'fila_excel': int(fila_excel) if isinstance(fila_excel, (int, float)) else None,
+                        'presta': e_presta['nombre'] or presta, 'recibe': e_recibe['nombre'] or recibe,
+                        'org_ventas': e_presta['org_ventas'], 'solicitante_sap': e_recibe['codigo_sap'],
+                        'importe': importe})
+
+    try:
+        r = requests.get(f'{SUPABASE_URL}/rest/v1/{INT_PEDIDOS}',
+                         params={'select': 'id,item,importe,estado_sap,pedido_sap,org_ventas,solicitante_sap',
+                                 'periodo': f'eq.{periodo}', 'limit': 3000}, headers=sb_headers(), timeout=20)
+        if _falta_tabla(r):
+            return error(AVISO_SQL_INTERESES, 409)
+        r.raise_for_status()
+        existentes = {int(f['item']): f for f in r.json()}
+
+        nuevos, actualizados, sin_cambio, avisos = [], 0, 0, []
+        for v in validas:
+            ex = existentes.get(v['item'])
+            previo = v.pop('pedido_previo')
+            marca_creado = {'estado_sap': 'Creado', 'pedido_sap': previo, 'error_sap': None, 'fecha_pedido_sap': ahora()} if previo else {}
+            if ex is None:
+                nuevos.append({**v, **marca_creado, 'cargado_por': g.usuario['nombre']})
+                continue
+            igual = (round(float(ex.get('importe') or 0), 2) == v['importe'] and ex.get('org_ventas') == v['org_ventas']
+                     and ex.get('solicitante_sap') == v['solicitante_sap'])
+            if ex.get('estado_sap') in ('Creado', 'En proceso'):
+                if previo and ex.get('pedido_sap') and previo != ex.get('pedido_sap'):
+                    avisos.append(f"Item {v['item']}: el Excel dice pedido {previo}, pero el portal tiene {ex.get('pedido_sap')}. Revisa en SAP.")
+                elif igual:
+                    sin_cambio += 1
+                else:
+                    avisos.append(f"Item {v['item']}: ya tiene pedido {ex.get('pedido_sap') or '(en proceso)'} con otros datos "
+                                  f"(antes S/ {float(ex.get('importe') or 0):,.2f}, ahora S/ {v['importe']:,.2f}). No se cambió.")
+                continue
+            if igual and ex.get('estado_sap') is None and not previo:
+                sin_cambio += 1
+                continue
+            cambios = {k: v[k] for k in ('fila_excel', 'presta', 'recibe', 'org_ventas', 'solicitante_sap', 'importe')}
+            cambios.update(marca_creado or {'estado_sap': None, 'error_sap': None})
+            rp = requests.patch(f'{SUPABASE_URL}/rest/v1/{INT_PEDIDOS}',
+                                params={'id': f"eq.{ex['id']}", 'or': '(estado_sap.is.null,estado_sap.eq.Error)'},
+                                headers=sb_headers({'Prefer': 'return=minimal'}), json=cambios, timeout=15)
+            rp.raise_for_status()
+            actualizados += 1
+        if nuevos:
+            for n in nuevos:
+                for k in ('estado_sap', 'pedido_sap', 'error_sap', 'fecha_pedido_sap'):
+                    n.setdefault(k, None)
+            ri = requests.post(f'{SUPABASE_URL}/rest/v1/{INT_PEDIDOS}', params={'on_conflict': 'periodo,item'},
+                               headers=sb_headers({'Prefer': 'resolution=ignore-duplicates,return=minimal'}),
+                               json=nuevos, timeout=20)
+            if not ri.ok:
+                log.error('Intereses lote: Supabase respondió %s %s', ri.status_code, (ri.text or '')[:300])
+                return error('No se pudo guardar la carga. Intenta de nuevo.', 502)
+    except Exception as ex:
+        log.error('Intereses lote: %s', ex)
+        return error('No se pudo guardar la carga. Intenta de nuevo.', 502)
+
+    return jsonify({'ok': True, 'nuevos': len(nuevos), 'ya_con_pedido': sum(1 for n in nuevos if n.get('pedido_sap')),
+                    'actualizados': actualizados, 'sin_cambio': sin_cambio,
+                    'fuera_de_alcance': fuera, 'en_cero': en_cero, 'rechazadas': rechazadas, 'avisos': avisos}), 200
+
+
+@app.route('/intereses/quitar', methods=['POST'])
+@solo_administradora
+def intereses_quitar():
+    """Quita del período lo que todavía no tiene pedido (sin crear o con error). Lo creado nunca se borra."""
+    data = request.get_json(silent=True) or {}
+    periodo = limpiar(data.get('periodo'), 10)
+    if not PERIODO_RE.match(periodo):
+        return error('Período inválido.', 400)
+    try:
+        r = requests.delete(f'{SUPABASE_URL}/rest/v1/{INT_PEDIDOS}',
+                            params={'periodo': f'eq.{periodo}', 'or': '(estado_sap.is.null,estado_sap.eq.Error)'},
+                            headers=sb_headers({'Prefer': 'return=representation'}), timeout=20)
+        r.raise_for_status()
+        n = len(r.json() or [])
+    except Exception as ex:
+        log.error('Intereses quitar: %s', ex)
+        return error('No se pudo quitar. Intenta de nuevo.', 502)
+    return jsonify({'ok': True, 'quitados': n}), 200
+
+
+@app.route('/intereses/<int:pid>/sap', methods=['POST'])
+@solo_administradora
+def intereses_sap_manual(pid):
+    """Anotar a mano el n.º de pedido (queda Creado) o pedir que el script lo vuelva a intentar."""
+    data = request.get_json(silent=True) or {}
+    if 'pedido_sap' in data:
+        p = normalizar_doc(data.get('pedido_sap'))
+        if not PEDIDO_RE.match(p):
+            return error('El n.º de pedido debe llevar solo dígitos (entre 5 y 12).', 400)
+        cambios = {'pedido_sap': p, 'estado_sap': 'Creado', 'error_sap': None, 'fecha_pedido_sap': ahora()}
+        filtro = {'id': f'eq.{pid}'}
+    elif data.get('reintentar') is True:
+        cambios = {'estado_sap': None, 'error_sap': None}
+        filtro = {'id': f'eq.{pid}', 'estado_sap': 'in.(Error,"En proceso")'}
+    else:
+        return error('No hay nada que guardar.', 400)
+    try:
+        r = requests.patch(f'{SUPABASE_URL}/rest/v1/{INT_PEDIDOS}', params=filtro,
+                           headers=sb_headers({'Prefer': 'return=representation'}), json=cambios, timeout=15)
+        r.raise_for_status()
+        if not r.json():
+            return error('No se encontró el pedido o ya fue creado.', 409)
+    except Exception as ex:
+        log.error('Intereses %s manual: %s', pid, ex)
+        return error('No se pudo guardar. Intenta de nuevo.', 502)
+    return jsonify({'ok': True}), 200
+
+
+@app.route('/sap/intereses/pendientes', methods=['GET'])
+@agente
+def sap_intereses_pendientes():
+    """Pedidos de intereses que el script de SAP todavía no creó (los más antiguos primero)."""
+    try:
+        limite = min(max(int(request.args.get('limite', 200)), 1), 500)
+    except ValueError:
+        limite = 200
+    try:
+        r = requests.get(f'{SUPABASE_URL}/rest/v1/{INT_PEDIDOS}',
+                         params={'select': '*', 'estado_sap': 'is.null', 'order': 'periodo.asc,item.asc', 'limit': limite},
+                         headers=sb_headers(), timeout=20)
+        if _falta_tabla(r):
+            return jsonify({'pedidos': [], 'aviso': AVISO_SQL_INTERESES}), 200
+        r.raise_for_status()
+    except Exception as ex:
+        log.error('SAP intereses pendientes: %s', ex)
+        return error('No se pudo leer los pedidos de intereses. Intenta de nuevo en un momento.', 502)
+    return jsonify({'pedidos': r.json()}), 200
+
+
+@app.route('/sap/intereses/resultado', methods=['POST'])
+@agente
+def sap_intereses_resultado():
+    """El script avisa: «En proceso» (justo antes de abrir VA01), «Creado» con su n.º o «Error» con el motivo.
+    «En proceso» solo se acepta si nadie más lo tomó, así dos corridas no crean el mismo pedido."""
+    data = request.get_json(silent=True) or {}
+    try:
+        pid = int(data.get('id'))
+    except (TypeError, ValueError):
+        return error('Datos inválidos.', 400)
+    resultado = limpiar(data.get('resultado'), 12)
+    if resultado not in INT_ESTADOS:
+        return error('Datos inválidos.', 400)
+    cambios = {'estado_sap': resultado, 'error_sap': limpiar(data.get('error'), 300) or None}
+    if resultado == 'En proceso':
+        filtro = {'id': f'eq.{pid}', 'estado_sap': 'is.null'}
+    else:
+        filtro = {'id': f'eq.{pid}', 'or': '(estado_sap.is.null,estado_sap.eq."En proceso")'}
+    if resultado == 'Creado':
+        p = normalizar_doc(data.get('pedido_sap'))
+        if not PEDIDO_RE.match(p):
+            return error('El n.º de pedido debe llevar solo dígitos (entre 5 y 12).', 400)
+        cambios.update({'pedido_sap': p, 'fecha_pedido_sap': ahora(), 'error_sap': None})
+    try:
+        r = requests.patch(f'{SUPABASE_URL}/rest/v1/{INT_PEDIDOS}', params=filtro,
+                           headers=sb_headers({'Prefer': 'return=representation'}), json=cambios, timeout=15)
+        r.raise_for_status()
+        if not r.json():
+            return error('Ese pedido ya no está pendiente (lo tomó otra corrida o se quitó del portal).', 409)
+    except Exception as ex:
+        log.error('SAP intereses resultado %s: %s', pid, ex)
+        return error('No se pudo guardar el resultado. Intenta de nuevo.', 502)
+    return jsonify({'ok': True}), 200
+
+
+if __name__ == '__main__':
+    app.run(host='0.0.0.0', port=int(os.getenv('PORT', 5000)))
